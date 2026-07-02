@@ -1,6 +1,7 @@
 # ENSC-429-Audio Processing Application
 The objective of this project was to create a Python application capable of providing a variety of audio tuning features like autotune
 # Types of Audio Transformations
+The following are a list of the audio effects implemented into this project
 ## Autotune
 Allows the user to implement an autotuning effect to the audio files
 ## Echo
