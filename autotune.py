@@ -1,6 +1,6 @@
 import librosa
 import numpy as np
-import scipy
+import scipy.signal
 import pitch
 
 def scale_autotune(y, sr):
@@ -13,21 +13,11 @@ def scale_autotune(y, sr):
         return sorted([(root + i) % 12 for i in [0, 2, 3, 5, 7, 8, 10]])
     
     # Butterworth Lowpass
+    # Passing fs=sr lets scipy normalize the cutoff against Nyquist (sr / 2) itself.
+    # output='sos' returns second-order sections, which stay numerically stable at higher orders
+    # (a 5th-order (b, a) filter can lose precision when the cutoff is close to Nyquist).
     def butter_lowpass(cutoff_hz, sr, order):
-        normalized_cutoff = cutoff_hz / sr
-        b, a = scipy.signal.butter(order, normalized_cutoff, btype='low', analog=False)
-        return b, a
-
-    # Pitch Shifting
-    def pitch_shift(y_frame, sr, n_steps, hop_length=512, n_fft=2048):
-
-        # Calculates the STFT of the frame -> Does vocoder shift -> Calculates ISTFT (Similar framework to pitch shift effect)
-        D = librosa.stft(y_frame, n_fft=n_fft, hop_length=hop_length)
-        rate = 2 ** (-n_steps / 12)
-        D_shifted = librosa.phase_vocoder(D, rate=rate, hop_length=hop_length)
-        y_shifted = librosa.istft(D_shifted, hop_length=hop_length, length=len(y_frame))
-
-        return y_shifted
+        return scipy.signal.butter(order, cutoff_hz, btype='low', fs=sr, output='sos')
 
     # Key detection
     def detect_key(y_segment, sr):
@@ -63,10 +53,17 @@ def scale_autotune(y, sr):
     audio_length = 2.5
     hop_length = 512
     frame_length = 2048
-    
+
+    # librosa requires floating-point audio (input may be int16 from a previous effect)
+    y = np.asarray(y, dtype=np.float64)
+
     # Low pass to get rid of high pitch noise
-    b, a = butter_lowpass(cutoff_hz=18000, sr=sr, order=5)
-    y = scipy.signal.lfilter(b, a, y)
+    # The cutoff must be below Nyquist (sr / 2); at low sample rates (e.g. 16 kHz or 32 kHz)
+    # there is no content above 18 kHz to remove, so the filter is skipped.
+    cutoff_hz = 18000
+    if cutoff_hz < sr / 2:
+        sos = butter_lowpass(cutoff_hz=cutoff_hz, sr=sr, order=5)
+        y = scipy.signal.sosfilt(sos, y)
 
     # Double checking minimum size requiremnts / not enough energy
     if np.max(np.abs(y)) < 1e-5 or len(y) < 2048:
@@ -121,31 +118,36 @@ def scale_autotune(y, sr):
                 f0_corrected[j] = librosa.midi_to_hz(corrected_midi)
 
     #--------Pitch Shift and Output section----------#
-    y_autotuned = np.zeros_like(y)
+    # Grain-based pitch shift: each grain is read at spacing r (scaling its frequencies by r),
+    # Hann-windowed, and overlap-added back at its original position.
+    N = frame_length
+    window = np.hanning(N)
+    offsets = np.arange(N) - N // 2
+    sample_idx = np.arange(len(y))
+    y_autotuned = np.zeros(len(y))
+    norm = np.zeros(len(y))
 
     for i, (f_orig, f_corr) in enumerate(zip(f_0, f0_corrected)):
-        # Going through each frame
-        start_sample = i * hop_length
-        end_sample = start_sample + frame_length
-
-        # Overextending
-        if end_sample > len(y):
-            break 
-        
-        frame = y[start_sample:end_sample]
-
-        # Condition checks
-        if (
-            not np.isnan(f_orig) and not np.isnan(f_corr) and f_orig > 0 and len(frame) >= 1024 and np.max(np.abs(frame)) > 1e-5
-        ):
-            # Figures out required semitone shift and utilizes pitch_shift function in autotune file
-            n_steps = 12 * np.log2(f_corr / f_orig)
-            shifted = pitch_shift(frame, sr=sr, n_steps=n_steps, hop_length=hop_length)
-            y_autotuned[start_sample:end_sample] += shifted[:len(frame)]
+        if np.isnan(f_orig) or np.isnan(f_corr) or f_orig <= 0:
+            r = 1.0
         else:
-            y_autotuned[start_sample:end_sample] += frame
+            r = f_corr / f_orig
 
-    # Normalizing for return in proper format
-    y_tuned_normalized = y_autotuned / np.max(np.abs(y_autotuned))
-    y_tuned_int16 = np.int16(y_tuned_normalized * 32767)
-    return y_tuned_int16, sr
+        # Grain centred on the frame, matching pyin's center=True
+        c = i * hop_length
+        grain = np.interp(c + offsets * r, sample_idx, y, left=0.0, right=0.0) * window
+
+        start = c - N // 2
+        lo, hi = max(start, 0), min(start + N, len(y))
+        if lo >= hi:
+            continue
+        y_autotuned[lo:hi] += grain[lo - start:hi - start]
+        norm[lo:hi] += window[lo - start:hi - start]
+
+    # Undo the window overlap gain
+    y_autotuned /= np.maximum(norm, 1e-8)
+
+    peak = np.max(np.abs(y_autotuned)) if len(y_autotuned) else 0
+    if peak > 0:
+        y_autotuned /= peak
+    return np.int16(y_autotuned * 32767), sr
